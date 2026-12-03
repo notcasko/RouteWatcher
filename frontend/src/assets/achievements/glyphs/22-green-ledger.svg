@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-  <title>green ledger</title>
-  <g transform="translate(-2.625 -2.625) scale(1.2188)">
-    <rect x="4" y="4" width="16" height="16" opacity="0.6"></rect><path d="M7 16 L11 12 L13.5 14 L17 9"></path><path d="M14 9 H17 V12"></path>
-  </g>
-</svg>

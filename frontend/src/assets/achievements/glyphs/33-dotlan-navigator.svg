@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-  <title>dotlan navigator</title>
-  <g transform="translate(-2.3382 -1.1912) scale(1.1471)">
-    <path d="M4 6 L9 4 L15 6 L20 4 V18 L15 20 L9 18 L4 20 Z"></path><path d="M9 4 V18" opacity="0.6"></path><path d="M15 6 V20" opacity="0.6"></path><path d="M16 3 H21 V8"></path><path d="M16 8 L21 3"></path>
-  </g>
-</svg>
