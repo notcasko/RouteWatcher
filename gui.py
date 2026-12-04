@@ -26,6 +26,7 @@ from config import (
 )
 from db import get_best_routes, get_routes_for_screening, init_db, list_screenings
 from notify import format_isk
+from route_security import KillStatsFetcher, SystemGraph, sec_class
 from sso import open_market_in_eve, start_sso_pkce_login
 
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -152,6 +153,12 @@ class EveRouteWatcherGUI:
         self._ac_popup: Optional[tk.Toplevel] = None
         self._ac_list: Optional[tk.Listbox] = None
         self._current_hops: List[Dict[str, Any]] = []
+        self._sys_sec_cache: Dict[int, float] = {}
+        self._sys_graph = SystemGraph()
+        self._kill_fetcher = KillStatsFetcher()
+        self._sec_req_id = 0
+        self._sec_hops: List[Dict[str, Any]] = []
+        self._sec_scope_label = ""
         self._stop_polling = threading.Event()
         self._last_ui_state: Optional[tuple] = None
 
@@ -297,16 +304,19 @@ class EveRouteWatcherGUI:
         ttk.Button(r2, text="Save Settings", command=self.on_save_settings).pack(side=tk.RIGHT)
 
         # 3. Notebook Tabs
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
 
-        tab_main = ttk.Frame(nb)
-        tab_logs = ttk.Frame(nb)
-        nb.add(tab_main, text="Screenings & Best Routes")
-        nb.add(tab_logs, text="Watcher Logs")
+        self.tab_main = ttk.Frame(self.nb)
+        self.tab_screenings = ttk.Frame(self.nb)
+        self.tab_logs = ttk.Frame(self.nb)
+        self.nb.add(self.tab_main, text="Routes & Breakdown")
+        self.nb.add(self.tab_screenings, text="Past Screenings")
+        self.nb.add(self.tab_logs, text="Watcher Logs")
 
-        self._build_main_tab(tab_main)
-        self._build_logs_tab(tab_logs)
+        self._build_main_tab(self.tab_main)
+        self._build_screenings_tab(self.tab_screenings)
+        self._build_logs_tab(self.tab_logs)
 
     def _add_field(self, parent: ttk.Frame, label: str, var: tk.StringVar, width: int) -> None:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(0, 4))
@@ -320,18 +330,17 @@ class EveRouteWatcherGUI:
         f_hop = ttk.Frame(pane)
         ttk.Label(
             f_hop,
-            text="Selected Route Hop Breakdown  (click System/Station/Qty to copy | click Item to open in EVE Market)",
+            text="Selected Route Hop Breakdown  (click Station/Qty to copy | click Item to open in EVE Market)",
             style="Header.TLabel",
         ).pack(anchor=tk.W, pady=(2, 4))
-        cols_hop = ("hop", "from_sys", "from_st", "to_sys", "to_st", "item", "units", "buy", "sell", "profit", "jumps", "empty")
+        cols_hop = ("hop", "from_st", "to_st", "sec", "item", "units", "buy", "sell", "profit", "jumps", "empty")
         self.tree_hop = ttk.Treeview(f_hop, columns=cols_hop, show="headings", height=4)
         headings_hop = {
             "hop": ("Hop", 40),
-            "from_sys": ("Buy System (copy)", 115),
-            "from_st": ("Buy Station (copy)", 180),
-            "to_sys": ("Sell System (copy)", 115),
-            "to_st": ("Sell Station (copy)", 180),
-            "item": ("Item (open market)", 180),
+            "from_st": ("Buy Station (copy)", 220),
+            "to_st": ("Sell Station (copy)", 220),
+            "sec": ("Sec", 145),
+            "item": ("Item (open market)", 190),
             "units": ("Qty (copy)", 75),
             "buy": ("Buy ISK", 95),
             "sell": ("Sell ISK", 95),
@@ -346,13 +355,69 @@ class EveRouteWatcherGUI:
         self.tree_hop.pack(fill=tk.BOTH, expand=True)
         pane.add(f_hop, weight=2)
 
-        # 2nd (Middle): Routes
+        # 2nd: Route Security & Ship Kills
+        f_sec = ttk.Frame(pane)
+        hdr_sec = ttk.Frame(f_sec)
+        hdr_sec.pack(fill=tk.X, pady=(4, 4))
+        ttk.Label(
+            hdr_sec,
+            text="Route Security & Ship Kills (3h / 12h / 48h)",
+            style="Header.TLabel",
+        ).pack(side=tk.LEFT)
+        self.lbl_sec_summary = ttk.Label(
+            hdr_sec,
+            text="Select a route to inspect security & ship kills.",
+            foreground="#c9d1d9",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_sec_summary.pack(side=tk.LEFT, padx=(14, 0))
+        ttk.Button(
+            hdr_sec, text="Refresh Kills", command=self.on_refresh_route_kills
+        ).pack(side=tk.RIGHT)
+        self.btn_sec_full = ttk.Button(
+            hdr_sec, text="Full Route", command=self.on_show_full_route_kills, state=tk.DISABLED
+        )
+        self.btn_sec_full.pack(side=tk.RIGHT, padx=(0, 6))
+
+        cols_sec = ("order", "system", "sec", "k3", "k12", "k48")
+        self.tree_sec = ttk.Treeview(f_sec, columns=cols_sec, show="headings", height=4)
+        headings_sec = {
+            "order": ("#", 45),
+            "system": ("System (click to copy)", 190),
+            "sec": ("Security", 110),
+            "k3": ("3h Kills", 90),
+            "k12": ("12h Kills", 95),
+            "k48": ("48h Kills", 95),
+        }
+        for c, (txt, w) in headings_sec.items():
+            self.tree_sec.heading(c, text=txt)
+            self.tree_sec.column(
+                c,
+                width=w,
+                anchor=tk.E if c in ("order", "k3", "k12", "k48") else tk.W,
+            )
+        self.tree_sec.tag_configure("high", foreground="#3fb950")
+        self.tree_sec.tag_configure("low", foreground="#d29922")
+        self.tree_sec.tag_configure("null", foreground="#f85149")
+        self.tree_sec.tag_configure("muted", foreground="#8b949e")
+        sb_sec = ttk.Scrollbar(f_sec, orient=tk.VERTICAL, command=self.tree_sec.yview)
+        self.tree_sec.configure(yscrollcommand=sb_sec.set)
+        self.tree_sec.bind("<ButtonRelease-1>", self.on_sec_click)
+        self.tree_sec.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb_sec.pack(side=tk.RIGHT, fill=tk.Y)
+        pane.add(f_sec, weight=1)
+
+        # 3rd (Bottom): Routes
         f_rt = ttk.Frame(pane)
-        self.lbl_routes_hdr = ttk.Label(f_rt, text="Routes", style="Header.TLabel")
-        self.lbl_routes_hdr.pack(anchor=tk.W, pady=(4, 4))
+        hdr_rt = ttk.Frame(f_rt)
+        hdr_rt.pack(fill=tk.X, pady=(4, 4))
+        self.lbl_routes_hdr = ttk.Label(hdr_rt, text="Routes", style="Header.TLabel")
+        self.lbl_routes_hdr.pack(side=tk.LEFT)
+        ttk.Button(hdr_rt, text="Best All-Time (>= Threshold)", command=self.show_all_best_profit).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(hdr_rt, text="Best ISK/Jump All-Time", command=self.show_all_best_ppj).pack(side=tk.RIGHT)
 
         cols_rt = ("rank", "total_profit", "profit_per_jump", "total_jumps", "hop_count", "margin_percent", "cargo_m3", "summary")
-        self.tree_rt = ttk.Treeview(f_rt, columns=cols_rt, show="headings", height=9)
+        self.tree_rt = ttk.Treeview(f_rt, columns=cols_rt, show="headings", height=12)
         headings_rt = {
             "rank": ("#", 38),
             "total_profit": ("Top-Book Profit", 120),
@@ -375,19 +440,22 @@ class EveRouteWatcherGUI:
         self.tree_rt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb_rt.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree_rt.bind("<<TreeviewSelect>>", self.on_select_route)
-        pane.add(f_rt, weight=3)
+        pane.add(f_rt, weight=4)
 
-        # 3rd (Bottom): Past Screenings
-        f_scr = ttk.Frame(pane)
+    def _build_screenings_tab(self, parent: ttk.Frame) -> None:
+        f_scr = ttk.Frame(parent, padding=(0, 4))
+        f_scr.pack(fill=tk.BOTH, expand=True)
         hdr_scr = ttk.Frame(f_scr)
-        hdr_scr.pack(fill=tk.X, pady=(4, 4))
-        ttk.Label(hdr_scr, text="Past Screenings", style="Header.TLabel").pack(side=tk.LEFT)
-        ttk.Button(hdr_scr, text="Reload History", command=self.refresh_data).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(hdr_scr, text="Best All-Time (>= Threshold)", command=self.show_all_best_profit).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(hdr_scr, text="Best ISK/Jump All-Time", command=self.show_all_best_ppj).pack(side=tk.RIGHT)
+        hdr_scr.pack(fill=tk.X, pady=(2, 6))
+        ttk.Label(
+            hdr_scr,
+            text="Past Screenings  (double-click a screening to view its routes)",
+            style="Header.TLabel",
+        ).pack(side=tk.LEFT)
+        ttk.Button(hdr_scr, text="Reload History", command=self.refresh_data).pack(side=tk.RIGHT)
 
         cols_scr = ("id", "time", "system", "station", "qual", "total", "top_profit", "best_ppj", "dur", "status")
-        self.tree_scr = ttk.Treeview(f_scr, columns=cols_scr, show="headings", height=6)
+        self.tree_scr = ttk.Treeview(f_scr, columns=cols_scr, show="headings")
         headings_scr = {
             "id": ("ID", 45),
             "time": ("Time", 145),
@@ -408,7 +476,7 @@ class EveRouteWatcherGUI:
         self.tree_scr.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb_scr.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree_scr.bind("<<TreeviewSelect>>", self.on_select_screening)
-        pane.add(f_scr, weight=2)
+        self.tree_scr.bind("<Double-1>", lambda _e: self.nb.select(self.tab_main))
 
     def _build_logs_tab(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent, padding=(0, 6))
@@ -605,6 +673,7 @@ class EveRouteWatcherGUI:
 
         self.tree_rt.delete(*self.tree_rt.get_children())
         self.tree_hop.delete(*self.tree_hop.get_children())
+        self._update_route_security([])
         for idx, r in enumerate(self.current_routes, start=1):
             self.tree_rt.insert(
                 "",
@@ -636,16 +705,16 @@ class EveRouteWatcherGUI:
         self._current_hops = hops
         self.tree_hop.delete(*self.tree_hop.get_children())
         for i, h in enumerate(hops, start=1):
+            sec_str = self._format_hop_sec(h)
             self.tree_hop.insert(
                 "",
                 tk.END,
                 iid=str(i - 1),
                 values=(
                     i,
-                    h["system_name"],
                     h.get("station_name") or f"Station {h['location_id']}",
-                    h["dest_system_name"],
                     h.get("dest_station_name") or f"Station {h['dest_location_id']}",
+                    sec_str,
                     h["type_name"],
                     h["units"],
                     f"{h['buy_price']:,.2f}",
@@ -655,6 +724,227 @@ class EveRouteWatcherGUI:
                     h["empty_jumps"],
                 ),
             )
+        self._update_route_security(hops)
+
+    def on_refresh_route_kills(self) -> None:
+        if self._sec_hops:
+            self._update_route_security(self._sec_hops, force=True, scope_label=self._sec_scope_label)
+
+    def on_show_full_route_kills(self) -> None:
+        if self._current_hops:
+            self._update_route_security(self._current_hops)
+
+    def _update_route_security(
+        self, hops: List[Dict[str, Any]], force: bool = False, scope_label: str = ""
+    ) -> None:
+        self._sec_req_id += 1
+        req_id = self._sec_req_id
+        self._sec_hops = list(hops)
+        self._sec_scope_label = scope_label
+        self.btn_sec_full.config(state=tk.NORMAL if scope_label and self._current_hops else tk.DISABLED)
+        self.tree_sec.delete(*self.tree_sec.get_children())
+
+        if not hops:
+            self.lbl_sec_summary.config(text="Select a route to inspect security & ship kills.")
+            return
+
+        sys_ids, total_jumps = self._sys_graph.extract_route_systems(
+            hops, min_security=self.cfg.min_route_security
+        )
+        if not sys_ids:
+            self.lbl_sec_summary.config(text="SDE stargate data unavailable (run a scan or wait for SDE).")
+            return
+
+        route_sys_info = []
+        for idx, sid in enumerate(sys_ids, start=1):
+            name, sec = self._sys_graph.system_info(sid)
+            route_sys_info.append((idx, sid, name, sec, sec_class(sec)))
+
+        # Fetch lowest-security systems first so dangerous systems appear immediately
+        fetch_order = [item[1] for item in sorted(route_sys_info, key=lambda x: (x[3], x[0]))]
+        live_results: Dict[int, tuple] = {}
+        if not force:
+            for sid in fetch_order:
+                cached = self._kill_fetcher.get_cached(sid)
+                if cached is not None:
+                    live_results[sid] = cached
+
+        if len(live_results) == len(sys_ids):
+            self._render_route_security(
+                req_id, route_sys_info, total_jumps, live_results, 0, len(sys_ids), len(sys_ids), scope_label
+            )
+            return
+
+        if live_results:
+            self._render_route_security(
+                req_id, route_sys_info, total_jumps, dict(live_results), 0, len(live_results), len(sys_ids), scope_label
+            )
+        else:
+            prefix = f"[{scope_label}] " if scope_label else ""
+            self.lbl_sec_summary.config(
+                text=f"{prefix}{total_jumps} jumps ({len(sys_ids)} systems)  |  Fetching kill data (0/{len(sys_ids)})..."
+            )
+
+        def _worker() -> None:
+            errors_cnt = 0
+
+            def _on_sys(sid: int, val: Optional[tuple], done: int, total: int) -> None:
+                nonlocal errors_cnt
+                if req_id != self._sec_req_id:
+                    return
+                if sid != -1:
+                    if val is not None:
+                        live_results[sid] = val
+                    else:
+                        errors_cnt += 1
+                snap = dict(live_results)
+                err_snap = errors_cnt
+                self.root.after(
+                    0,
+                    lambda s=snap, e=err_snap, d=done, t=total: self._render_route_security(
+                        req_id, route_sys_info, total_jumps, s, e, d, t, scope_label
+                    ),
+                )
+
+            results, errors = self._kill_fetcher.fetch_systems_batch(
+                fetch_order,
+                force=force,
+                on_system=_on_sys,
+                cancel_check=lambda: req_id != self._sec_req_id,
+            )
+            if req_id == self._sec_req_id:
+                self.root.after(
+                    0,
+                    lambda: self._render_route_security(
+                        req_id, route_sys_info, total_jumps, results, errors, len(sys_ids), len(sys_ids), scope_label
+                    ),
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _render_route_security(
+        self,
+        req_id: int,
+        route_sys_info: List[tuple],
+        total_jumps: int,
+        results: Dict[int, tuple],
+        errors: int,
+        done: int = 0,
+        total: int = 0,
+        scope_label: str = "",
+    ) -> None:
+        if req_id != self._sec_req_id:
+            return
+
+        self.tree_sec.delete(*self.tree_sec.get_children())
+        hs_cnt = ls_cnt = ns_cnt = 0
+        tot = [0, 0, 0]
+        hs_k = [0, 0, 0]
+        ls_k = [0, 0, 0]
+        ns_k = [0, 0, 0]
+        shown = 0
+
+        for idx, sid, name, sec, band in route_sys_info:
+            k3, k12, k48 = results.get(sid, (0, 0, 0))
+            tot[0] += k3
+            tot[1] += k12
+            tot[2] += k48
+            if band == "High":
+                hs_cnt += 1
+                hs_k[0] += k3
+                hs_k[1] += k12
+                hs_k[2] += k48
+                tag = "high"
+            elif band == "Low":
+                ls_cnt += 1
+                ls_k[0] += k3
+                ls_k[1] += k12
+                ls_k[2] += k48
+                tag = "low"
+            else:
+                ns_cnt += 1
+                ns_k[0] += k3
+                ns_k[1] += k12
+                ns_k[2] += k48
+                tag = "null"
+
+            if k48 > 0:
+                shown += 1
+                self.tree_sec.insert(
+                    "",
+                    tk.END,
+                    values=(idx, name, f"{sec:.1f} ({band})", k3, k12, k48),
+                    tags=(tag,),
+                )
+
+        is_complete = total > 0 and done >= total
+        if shown == 0 and is_complete:
+            self.tree_sec.insert(
+                "",
+                tk.END,
+                values=("", "No ship kills in the last 48h along this route", "", 0, 0, 0),
+                tags=("muted",),
+            )
+
+        sys_parts = [f"{hs_cnt} HS", f"{ls_cnt} LS"]
+        if ns_cnt > 0:
+            sys_parts.append(f"{ns_cnt} NS")
+
+        prefix = f"[{scope_label}]  " if scope_label else ""
+        summary = (
+            f"{prefix}{total_jumps} jumps ({' / '.join(sys_parts)})  |  "
+            f"Total Kills (3h/12h/48h): {tot[0]} / {tot[1]} / {tot[2]}  |  "
+            f"Highsec: {hs_k[0]} / {hs_k[1]} / {hs_k[2]}  |  "
+            f"Lowsec: {ls_k[0]} / {ls_k[1]} / {ls_k[2]}"
+        )
+        if ns_cnt > 0 or ns_k[2] > 0:
+            summary += f"  |  Nullsec: {ns_k[0]} / {ns_k[1]} / {ns_k[2]}"
+        if not is_complete and total > 0:
+            summary += f"  |  Fetching ({done}/{total})..."
+        if errors > 0:
+            summary += f"  |  ({errors} failed)"
+        self.lbl_sec_summary.config(text=summary)
+
+    def on_sec_click(self, event) -> None:
+        row_id = self.tree_sec.identify_row(event.y)
+        col_id = self.tree_sec.identify_column(event.x)
+        if not row_id or col_id != "#2":
+            return
+        vals = self.tree_sec.item(row_id, "values")
+        if not vals or not vals[0]:
+            return
+        sys_name = str(vals[1])
+        self.root.clipboard_clear()
+        self.root.clipboard_append(sys_name)
+        self.root.update()
+        self._show_toast(f"Copied: {sys_name}")
+
+    def _get_sys_sec(self, system_id: int) -> Optional[float]:
+        if system_id in self._sys_sec_cache:
+            return self._sys_sec_cache[system_id]
+        if not SDE_DB_PATH.exists():
+            return None
+        try:
+            with sqlite3.connect(str(SDE_DB_PATH), timeout=2.0) as conn:
+                row = conn.execute("SELECT security FROM systems WHERE id = ?", (system_id,)).fetchone()
+                if row:
+                    self._sys_sec_cache[system_id] = float(row[0])
+                    return float(row[0])
+        except Exception:
+            pass
+        return None
+
+    def _format_hop_sec(self, h: Dict[str, Any]) -> str:
+        s_sec = h.get("start_sec")
+        e_sec = h.get("end_sec")
+        m_sec = h.get("min_sec")
+        if s_sec is not None and e_sec is not None and m_sec is not None:
+            return f"{s_sec:.1f}-{e_sec:.1f} (lowest {m_sec:.2f})"
+        s_sec = self._get_sys_sec(h.get("system_id", 0))
+        e_sec = self._get_sys_sec(h.get("dest_system_id", 0))
+        if s_sec is not None and e_sec is not None:
+            return f"{s_sec:.1f}-{e_sec:.1f}"
+        return "-"
 
     def _load_system_names(self) -> List[str]:
         if not SDE_DB_PATH.exists():
@@ -797,16 +1087,13 @@ class EveRouteWatcherGUI:
         if hop_idx < 0 or hop_idx >= len(self._current_hops):
             return
         hop = self._current_hops[hop_idx]
+        self._update_route_security([hop], scope_label=f"Hop {hop_idx + 1}")
 
-        # #2 = Buy System, #3 = Buy Station, #4 = Sell System, #5 = Sell Station, #7 = Qty -> copy to clipboard
-        if col_num in (2, 3, 4, 5, 7):
+        # #2 = Buy Station, #3 = Sell Station, #6 = Qty -> copy to clipboard
+        if col_num in (2, 3, 6):
             if col_num == 2:
-                val = hop["system_name"]
-            elif col_num == 3:
                 val = hop.get("station_name") or f"Station {hop['location_id']}"
-            elif col_num == 4:
-                val = hop["dest_system_name"]
-            elif col_num == 5:
+            elif col_num == 3:
                 val = hop.get("dest_station_name") or f"Station {hop['dest_location_id']}"
             else:
                 val = str(hop["units"])
@@ -816,8 +1103,8 @@ class EveRouteWatcherGUI:
             self._show_toast(f'Copied "{val}" to clipboard')
             return
 
-        # #6 = Item -> Open Market in EVE (or prompt SSO login + copy item name)
-        if col_num == 6:
+        # #5 = Item -> Open Market in EVE (or prompt SSO login + copy item name)
+        if col_num == 5:
             type_id = hop["type_id"]
             type_name = hop["type_name"]
             self.root.clipboard_clear()

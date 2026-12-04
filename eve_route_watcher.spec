@@ -17,7 +17,7 @@ a = Analysis(
     datas=[],
     hiddenimports=[
         "gui", "watcher", "scan_worker", "scanner", "esi", "sde",
-        "db", "config", "notify", "sso",
+        "db", "config", "notify", "sso", "route_security",
         "psutil", "winreg", "sqlite3", "ujson", "requests", "win11toast",
         "winrt.windows.ui.notifications",
         "winrt.windows.data.xml.dom",
