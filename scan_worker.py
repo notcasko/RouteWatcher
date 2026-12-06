@@ -40,10 +40,10 @@ def main() -> int:
         sde = load_sde(log)
         log.info(
             f"Starting scan: system={cfg.system_name} station='{cfg.station_filter}' "
-            f"cargo={cfg.cargo_capacity}m3 margin>={cfg.min_margin}% "
-            f"hops={cfg.min_hops}-{cfg.max_hops} mode={cfg.route_mode} "
-            f"empty={cfg.allow_empty_hops} sec>={cfg.min_route_security} "
-            f"structs={cfg.include_structures} min_profit={format_isk(cfg.min_profit_isk)}"
+            f"cargo={cfg.cargo_capacity}m3 budget={format_isk(cfg.budget_isk) if cfg.budget_isk > 0 else 'Unlim'} "
+            f"margin>={cfg.min_margin}% hops={cfg.min_hops}-{cfg.max_hops} mode={cfg.route_mode} "
+            f"empty={cfg.allow_empty_hops} multi_item={cfg.multi_item} single_hop={cfg.single_hop_cargo} "
+            f"sec>={cfg.min_route_security} structs={cfg.include_structures} min_profit={format_isk(cfg.min_profit_isk)}"
         )
         routes = run_route_scan(sde, cfg, log)
         duration_ms = int((time.perf_counter() - t0) * 1000)
@@ -69,6 +69,10 @@ def main() -> int:
                 "min_hops": cfg.min_hops,
                 "max_hops": cfg.max_hops,
                 "allow_empty_hops": cfg.allow_empty_hops,
+                "multi_item": cfg.multi_item,
+                "single_hop_cargo": cfg.single_hop_cargo,
+                "budget_isk": cfg.budget_isk,
+                "min_item_profit_isk": cfg.min_item_profit_isk,
                 "min_profit_isk": cfg.min_profit_isk,
                 "min_route_security": cfg.min_route_security,
                 "sales_tax_percent": cfg.sales_tax_percent,

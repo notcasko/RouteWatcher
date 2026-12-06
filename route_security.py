@@ -119,11 +119,14 @@ class SystemGraph:
             return [], 0
 
         full_path: List[int] = []
-        for idx, h in enumerate(hops):
-            src = int(h["system_id"])
-            dst = int(h["dest_system_id"])
+        if hops and isinstance(hops[0].get("path_legs"), list):
+            leg_pairs = [(int(leg[0]), int(leg[1])) for leg in hops[0]["path_legs"]]
+        else:
+            leg_pairs = [(int(h["system_id"]), int(h["dest_system_id"])) for h in hops]
+
+        for idx, (src, dst) in enumerate(leg_pairs):
             if idx > 0:
-                prev_dst = int(hops[idx - 1]["dest_system_id"])
+                prev_dst = leg_pairs[idx - 1][1]
                 if prev_dst != src:
                     empty_leg = self.shortest_path(prev_dst, src, min_security)
                     if not full_path:

@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
 if getattr(sys, "frozen", False):
@@ -29,6 +29,10 @@ class WatcherConfig:
     min_hops: int = 1
     max_hops: int = 2
     allow_empty_hops: bool = True
+    multi_item: bool = True
+    single_hop_cargo: bool = True
+    budget_isk: float = 0.0
+    min_item_profit_isk: float = 1_000_000.0
     min_profit_isk: float = 20_000_000.0
     min_route_security: float = 0.45
     sales_tax_percent: float = 8.0
@@ -41,6 +45,11 @@ class WatcherConfig:
     sso_refresh_token: str = ""
     sso_expires_at: int = 0
     sso_character_name: str = ""
+    window_geometry: str = "1220x800"
+    window_maximized: bool = False
+    main_sashes: str = ""
+    mid_sash: int = 0
+    column_widths: dict = field(default_factory=dict)
 
 
 def ensure_data_dir() -> None:
@@ -66,12 +75,16 @@ def load_config() -> WatcherConfig:
         cfg.max_hops = max(cfg.min_hops, min(10, int(cfg.max_hops)))
         cfg.scan_interval_minutes = max(1, int(cfg.scan_interval_minutes))
         cfg.cargo_capacity = max(1.0, float(cfg.cargo_capacity))
+        cfg.budget_isk = max(0.0, float(cfg.budget_isk))
+        cfg.min_item_profit_isk = max(0.0, float(cfg.min_item_profit_isk))
         cfg.min_margin = max(0.0, float(cfg.min_margin))
         cfg.min_profit_isk = max(0.0, float(cfg.min_profit_isk))
         cfg.system_name = (cfg.system_name or "Jita").strip()
         cfg.station_filter = (cfg.station_filter or "").strip()
         if cfg.route_mode not in ("balanced", "fastest", "safest"):
             cfg.route_mode = "balanced"
+        if not isinstance(cfg.column_widths, dict):
+            cfg.column_widths = {}
         return cfg
     except Exception:
         return WatcherConfig()

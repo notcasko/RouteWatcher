@@ -3,7 +3,7 @@ import logging
 import socket
 import threading
 import time
-from typing import Callable, List, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
 
@@ -157,6 +157,84 @@ def resolve_station_names(station_ids: Set[int], sde: SDEData, log: logging.Logg
                         sde.stations[sid] = (name, old_sys)
             except Exception as e:
                 log.debug(f"Failed to resolve station {sid}: {e}")
+
+
+def fetch_orders_for_pairs(
+    pairs: Set[Tuple[int, int]],
+    include_structures: bool = False,
+) -> Tuple[
+    Dict[Tuple[int, int, int], List[Tuple[float, int]]],
+    Dict[Tuple[int, int, int], List[Tuple[float, int]]],
+    Optional[str],
+]:
+    """
+    Fetches live ESI market orders for specific (region_id, type_id) pairs only.
+    Much faster than a full regional scan (typically 1 page per pair).
+    Returns: (sell_by_loc, buy_by_loc, earliest_expires_header)
+    """
+    sell_by_loc: Dict[Tuple[int, int, int], List[Tuple[float, int]]] = {}
+    buy_by_loc: Dict[Tuple[int, int, int], List[Tuple[float, int]]] = {}
+    if not pairs:
+        return sell_by_loc, buy_by_loc, None
+
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"})
+    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
+    sess.mount("https://", adapter)
+
+    expires_list: List[str] = []
+
+    def _fetch_pair(rid: int, tid: int) -> Tuple[List[dict], Optional[str]]:
+        base_url = f"{ESI_BASE}/markets/{rid}/orders/?datasource=tranquility&order_type=all&type_id={tid}"
+        all_orders: List[dict] = []
+        exp_hdr: Optional[str] = None
+        for attempt in range(3):
+            try:
+                resp = sess.get(f"{base_url}&page=1", timeout=(8, 20))
+                if resp.status_code == 404:
+                    return [], None
+                if resp.status_code in (420, 429, 500, 502, 503, 504):
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                exp_hdr = resp.headers.get("Expires")
+                x_pages = int(resp.headers.get("X-Pages", "1"))
+                all_orders.extend(resp.json())
+                for p in range(2, x_pages + 1):
+                    p_data, _ = _fetch_page_sync(sess, f"{base_url}&page={p}")
+                    if p_data:
+                        all_orders.extend(p_data)
+                return all_orders, exp_hdr
+            except Exception:
+                if attempt + 1 >= 3:
+                    return [], exp_hdr
+                time.sleep(0.5 * (attempt + 1))
+        return [], exp_hdr
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(pairs))) as pool:
+            futs = [pool.submit(_fetch_pair, rid, tid) for rid, tid in pairs]
+            for fut in as_completed(futs):
+                orders, exp_hdr = fut.result()
+                if exp_hdr:
+                    expires_list.append(exp_hdr)
+                for o in orders:
+                    vol = int(o.get("volume_remain", 0))
+                    if vol <= 0:
+                        continue
+                    loc_id = int(o.get("location_id", 0))
+                    if not include_structures and loc_id >= 1_000_000_000_000:
+                        continue
+                    key = (int(o["system_id"]), int(o["type_id"]), loc_id)
+                    entry = (float(o["price"]), vol)
+                    if o.get("is_buy_order"):
+                        buy_by_loc.setdefault(key, []).append(entry)
+                    else:
+                        sell_by_loc.setdefault(key, []).append(entry)
+    finally:
+        sess.close()
+
+    return sell_by_loc, buy_by_loc, (expires_list[0] if expires_list else None)
 
     if resolved:
         save_station_names(resolved)

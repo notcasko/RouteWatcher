@@ -9,7 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import winreg
 
 import psutil
@@ -27,6 +27,7 @@ from config import (
 from db import get_best_routes, get_routes_for_screening, init_db, list_screenings
 from notify import format_isk
 from route_security import KillStatsFetcher, SystemGraph, sec_class
+from scanner import refresh_single_route
 from sso import open_market_in_eve, start_sso_pkce_login
 
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -135,12 +136,21 @@ def fmt_ts(ts: int) -> str:
 
 class EveRouteWatcherGUI:
     def __init__(self, root: tk.Tk) -> None:
+        self.cfg = load_config()
         self.root = root
         self.root.title("EVE Route Watcher")
-        self.root.geometry("1220x800")
+        geom = (self.cfg.window_geometry or "").strip() or "1220x800"
+        try:
+            self.root.geometry(geom)
+        except tk.TclError:
+            self.root.geometry("1220x800")
         self.root.minsize(1000, 680)
-
-        self.cfg = load_config()
+        if self.cfg.window_maximized:
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+        self._raw_routes: List[Dict[str, Any]] = []
         self.current_routes: List[Dict[str, Any]] = []
         self.view_mode = "screening"  # "screening" | "all_best"
         self.selected_screening_id: Optional[int] = None
@@ -159,6 +169,13 @@ class EveRouteWatcherGUI:
         self._sec_req_id = 0
         self._sec_hops: List[Dict[str, Any]] = []
         self._sec_scope_label = ""
+        self._sec_debounce_after_id: Optional[str] = None
+        self._last_sec_path_key: Optional[tuple] = None
+        self._live_save_after_id: Optional[str] = None
+        self._win_save_after_id: Optional[str] = None
+        self._restoring_layout = True
+        self._sec_reach_cache: Dict[Tuple[tuple, float], bool] = {}
+        self._leg_jumps_cache: Dict[Tuple[int, int, float], Optional[int]] = {}
         self._stop_polling = threading.Event()
         self._last_ui_state: Optional[tuple] = None
 
@@ -166,6 +183,11 @@ class EveRouteWatcherGUI:
         self._build_ui()
         self._load_settings_to_ui()
         self.refresh_data()
+        self.root.after(100, lambda: self._restore_pane_sashes(done=False))
+        self.root.after(350, lambda: self._restore_pane_sashes(done=True))
+        self._bind_tree_column_saves()
+        self.root.bind("<F5>", lambda _e: self.on_refresh_selected_route())
+        self.root.bind("<Configure>", self._on_window_configure)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         threading.Thread(target=self._bg_poll_loop, daemon=True).start()
 
@@ -269,6 +291,10 @@ class EveRouteWatcherGUI:
         self.v_empty = tk.BooleanVar()
         self.v_structures = tk.BooleanVar()
         self.v_sound = tk.BooleanVar()
+        self.v_budget_m = tk.StringVar()
+        self.v_min_item_profit_m = tk.StringVar()
+        self.v_multi_item = tk.BooleanVar()
+        self.v_single_hop = tk.BooleanVar()
 
         r1 = ttk.Frame(cfg_frame)
         r1.pack(fill=tk.X, pady=2)
@@ -284,9 +310,10 @@ class EveRouteWatcherGUI:
         self._add_field(r1, "Cargo (m³):", self.v_cargo, 7)
         self._add_field(r1, "Min Margin %:", self.v_margin, 6)
         self._add_field(r1, "Min Profit (M ISK):", self.v_min_profit_m, 7)
-        self._add_field(r1, "Hops:", self.v_min_hops, 3)
+        self.ent_min_hops = self._add_field(r1, "Hops:", self.v_min_hops, 3)
         ttk.Label(r1, text="-").pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Entry(r1, textvariable=self.v_max_hops, width=3).pack(side=tk.LEFT, padx=(0, 10))
+        self.ent_max_hops = ttk.Entry(r1, textvariable=self.v_max_hops, width=3)
+        self.ent_max_hops.pack(side=tk.LEFT, padx=(0, 10))
 
         r2 = ttk.Frame(cfg_frame)
         r2.pack(fill=tk.X, pady=(4, 2))
@@ -294,14 +321,41 @@ class EveRouteWatcherGUI:
         ttk.Combobox(
             r2, textvariable=self.v_mode, values=["balanced", "fastest", "safest"], state="readonly", width=10
         ).pack(side=tk.LEFT, padx=(0, 10))
-        self._add_field(r2, "Min Sec (0=All, 0.45=HS):", self.v_min_sec, 5)
+        self.ent_min_sec = self._add_field(r2, "Min Sec (0=All, 0.45=HS):", self.v_min_sec, 5)
         self._add_field(r2, "Tax %:", self.v_tax, 5)
         self._add_field(r2, "Broker %:", self.v_broker, 5)
         self._add_field(r2, "Every (min):", self.v_interval, 4)
         ttk.Checkbutton(r2, text="Empty Hops", variable=self.v_empty).pack(side=tk.LEFT, padx=(4, 8))
         ttk.Checkbutton(r2, text="Structures", variable=self.v_structures).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Checkbutton(r2, text="Sound", variable=self.v_sound).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(r2, text="Save Settings", command=self.on_save_settings).pack(side=tk.RIGHT)
+
+        r3 = ttk.Frame(cfg_frame)
+        r3.pack(fill=tk.X, pady=(4, 2))
+        self.ent_budget = self._add_field(r3, "Budget (M ISK, 0=Unlim):", self.v_budget_m, 8)
+        self.ent_min_item_profit = self._add_field(r3, "Min Item Profit (M ISK):", self.v_min_item_profit_m, 6)
+
+        self._bind_live_numeric_entry(
+            self.ent_min_hops, self.v_min_hops, step=1, min_val=1, max_val=10, is_int=True, field_name="min_hops"
+        )
+        self._bind_live_numeric_entry(
+            self.ent_max_hops, self.v_max_hops, step=1, min_val=1, max_val=10, is_int=True, field_name="max_hops"
+        )
+        self._bind_live_numeric_entry(
+            self.ent_min_sec, self.v_min_sec, step=0.05, min_val=0.0, max_val=1.0, fmt="{:.2f}", field_name="min_sec"
+        )
+        self._bind_live_numeric_entry(
+            self.ent_budget, self.v_budget_m, step=1.0, shift_step=10.0, min_val=0.0, fmt="{:.1f}", field_name="budget"
+        )
+        self._bind_live_numeric_entry(
+            self.ent_min_item_profit, self.v_min_item_profit_m, step=0.1, shift_step=1.0, min_val=0.0, fmt="{:.1f}", field_name="min_item_profit"
+        )
+        ttk.Checkbutton(
+            r3, text="Multi-Item (pack under cargo)", variable=self.v_multi_item, command=self._on_toggle_setting
+        ).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Checkbutton(
+            r3, text="1-Hop Cargo Only (off = carry across hops & loop)", variable=self.v_single_hop, command=self._on_toggle_setting
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(r3, text="Save Settings", command=self.on_save_settings).pack(side=tk.RIGHT)
 
         # 3. Notebook Tabs
         self.nb = ttk.Notebook(self.root)
@@ -318,45 +372,118 @@ class EveRouteWatcherGUI:
         self._build_screenings_tab(self.tab_screenings)
         self._build_logs_tab(self.tab_logs)
 
-    def _add_field(self, parent: ttk.Frame, label: str, var: tk.StringVar, width: int) -> None:
+    def _add_field(self, parent: ttk.Frame, label: str, var: tk.StringVar, width: int) -> ttk.Entry:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Entry(parent, textvariable=var, width=width).pack(side=tk.LEFT, padx=(0, 10))
+        ent = ttk.Entry(parent, textvariable=var, width=width)
+        ent.pack(side=tk.LEFT, padx=(0, 10))
+        return ent
 
     def _build_main_tab(self, parent: ttk.Frame) -> None:
         pane = ttk.PanedWindow(parent, orient=tk.VERTICAL)
+        self.main_pane = pane
         pane.pack(fill=tk.BOTH, expand=True, pady=4)
+        pane.bind("<ButtonRelease-1>", lambda _e: self._schedule_save_window_state())
 
         # 1st (Top): Hop Details Breakdown
         f_hop = ttk.Frame(pane)
+        hdr_hop = ttk.Frame(f_hop)
+        hdr_hop.pack(fill=tk.X, pady=(2, 4))
         ttk.Label(
-            f_hop,
+            hdr_hop,
             text="Selected Route Hop Breakdown  (click Station/Qty to copy | click Item to open in EVE Market)",
             style="Header.TLabel",
-        ).pack(anchor=tk.W, pady=(2, 4))
-        cols_hop = ("hop", "from_st", "to_st", "sec", "item", "units", "buy", "sell", "profit", "jumps", "empty")
+        ).pack(side=tk.LEFT)
+        self.btn_refresh_route = ttk.Button(
+            hdr_hop,
+            text="Refresh Route Orders (F5)",
+            style="Accent.TButton",
+            command=self.on_refresh_selected_route,
+        )
+        self.btn_refresh_route.pack(side=tk.RIGHT)
+        self.lbl_route_live = ttk.Label(
+            hdr_hop,
+            text="",
+            foreground="#8b949e",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_route_live.pack(side=tk.RIGHT, padx=(0, 10))
+        cols_hop = ("hop", "from_st", "to_st", "sec", "item", "units", "vol", "buy", "sell", "profit", "jumps", "empty")
         self.tree_hop = ttk.Treeview(f_hop, columns=cols_hop, show="headings", height=4)
         headings_hop = {
-            "hop": ("Hop", 40),
-            "from_st": ("Buy Station (copy)", 220),
-            "to_st": ("Sell Station (copy)", 220),
-            "sec": ("Sec", 145),
-            "item": ("Item (open market)", 190),
+            "hop": ("Hop", 50),
+            "from_st": ("Buy Station (copy)", 215),
+            "to_st": ("Sell Station (copy)", 215),
+            "sec": ("Sec", 140),
+            "item": ("Item (open market)", 185),
             "units": ("Qty (copy)", 75),
+            "vol": ("Vol m³", 65),
             "buy": ("Buy ISK", 95),
             "sell": ("Sell ISK", 95),
-            "profit": ("Hop Profit", 100),
+            "profit": ("Item Profit", 100),
             "jumps": ("Jumps", 55),
             "empty": ("Empty", 55),
         }
         for c, (txt, w) in headings_hop.items():
             self.tree_hop.heading(c, text=txt)
-            self.tree_hop.column(c, width=w, anchor=tk.E if c in ("hop", "units", "buy", "sell", "profit", "jumps", "empty") else tk.W)
+            self.tree_hop.column(c, width=w, anchor=tk.E if c in ("hop", "units", "vol", "buy", "sell", "profit", "jumps", "empty") else tk.W)
+        self.tree_hop.tag_configure("high", foreground="#3fb950")
+        self.tree_hop.tag_configure("low", foreground="#d29922")
+        self.tree_hop.tag_configure("null", foreground="#f85149")
+        self.tree_hop.tag_configure("muted", foreground="#8b949e")
         self.tree_hop.bind("<ButtonRelease-1>", self.on_hop_click)
         self.tree_hop.pack(fill=tk.BOTH, expand=True)
         pane.add(f_hop, weight=2)
 
-        # 2nd: Route Security & Ship Kills
-        f_sec = ttk.Frame(pane)
+        # 2nd: Split Middle Pane -> Shopping List (left) + Route Security & Ship Kills (right)
+        mid_pane = ttk.PanedWindow(pane, orient=tk.HORIZONTAL)
+        self.mid_pane = mid_pane
+        pane.add(mid_pane, weight=1)
+        mid_pane.bind("<ButtonRelease-1>", lambda _e: self._schedule_save_window_state())
+
+        # 2a (Left): Shopping List
+        f_shop = ttk.Frame(mid_pane)
+        hdr_shop = ttk.Frame(f_shop)
+        hdr_shop.pack(fill=tk.X, pady=(4, 4))
+        ttk.Label(
+            hdr_shop,
+            text="Shopping List (by stop & station)",
+            style="Header.TLabel",
+        ).pack(side=tk.LEFT)
+        self.lbl_shop_summary = ttk.Label(
+            hdr_shop,
+            text="",
+            foreground="#8b949e",
+            font=("Segoe UI", 9),
+        )
+        self.lbl_shop_summary.pack(side=tk.LEFT, padx=(10, 0))
+
+        cols_shop = ("stop", "station", "item", "units", "vol", "cost", "dests")
+        self.tree_shop = ttk.Treeview(f_shop, columns=cols_shop, show="headings", height=4)
+        headings_shop = {
+            "stop": ("Stop", 42),
+            "station": ("Buy Station (copy)", 190),
+            "item": ("Item (open market)", 165),
+            "units": ("Qty (copy)", 75),
+            "vol": ("Vol m³", 65),
+            "cost": ("Est. Cost", 85),
+            "dests": ("Unload Hops", 130),
+        }
+        for c, (txt, w) in headings_shop.items():
+            self.tree_shop.heading(c, text=txt)
+            self.tree_shop.column(
+                c,
+                width=w,
+                anchor=tk.E if c in ("stop", "units", "vol", "cost") else tk.W,
+            )
+        sb_shop = ttk.Scrollbar(f_shop, orient=tk.VERTICAL, command=self.tree_shop.yview)
+        self.tree_shop.configure(yscrollcommand=sb_shop.set)
+        self.tree_shop.bind("<ButtonRelease-1>", self.on_shop_click)
+        self.tree_shop.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb_shop.pack(side=tk.RIGHT, fill=tk.Y)
+        mid_pane.add(f_shop, weight=1)
+
+        # 2b (Right): Route Security & Ship Kills
+        f_sec = ttk.Frame(mid_pane)
         hdr_sec = ttk.Frame(f_sec)
         hdr_sec.pack(fill=tk.X, pady=(4, 4))
         ttk.Label(
@@ -364,20 +491,6 @@ class EveRouteWatcherGUI:
             text="Route Security & Ship Kills (3h / 12h / 48h)",
             style="Header.TLabel",
         ).pack(side=tk.LEFT)
-        self.lbl_sec_summary = ttk.Label(
-            hdr_sec,
-            text="Select a route to inspect security & ship kills.",
-            foreground="#c9d1d9",
-            font=("Segoe UI", 9, "bold"),
-        )
-        self.lbl_sec_summary.pack(side=tk.LEFT, padx=(14, 0))
-        ttk.Button(
-            hdr_sec, text="Refresh Kills", command=self.on_refresh_route_kills
-        ).pack(side=tk.RIGHT)
-        self.btn_sec_full = ttk.Button(
-            hdr_sec, text="Full Route", command=self.on_show_full_route_kills, state=tk.DISABLED
-        )
-        self.btn_sec_full.pack(side=tk.RIGHT, padx=(0, 6))
 
         cols_sec = ("order", "system", "sec", "k3", "k12", "k48")
         self.tree_sec = ttk.Treeview(f_sec, columns=cols_sec, show="headings", height=4)
@@ -405,16 +518,28 @@ class EveRouteWatcherGUI:
         self.tree_sec.bind("<ButtonRelease-1>", self.on_sec_click)
         self.tree_sec.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb_sec.pack(side=tk.RIGHT, fill=tk.Y)
-        pane.add(f_sec, weight=1)
+        mid_pane.add(f_sec, weight=1)
 
         # 3rd (Bottom): Routes
         f_rt = ttk.Frame(pane)
         hdr_rt = ttk.Frame(f_rt)
-        hdr_rt.pack(fill=tk.X, pady=(4, 4))
+        hdr_rt.pack(fill=tk.X, pady=(4, 2))
         self.lbl_routes_hdr = ttk.Label(hdr_rt, text="Routes", style="Header.TLabel")
         self.lbl_routes_hdr.pack(side=tk.LEFT)
-        ttk.Button(hdr_rt, text="Best All-Time (>= Threshold)", command=self.show_all_best_profit).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(hdr_rt, text="Best ISK/Jump All-Time", command=self.show_all_best_ppj).pack(side=tk.RIGHT)
+        ttk.Button(hdr_rt, text="Refresh Kills", command=self.on_refresh_route_kills).pack(side=tk.RIGHT)
+
+        self.lbl_sec_summary = ttk.Label(
+            f_rt,
+            text="Select a route to inspect security & ship kills.",
+            foreground="#c9d1d9",
+            font=("Segoe UI", 9, "bold"),
+            justify=tk.LEFT,
+        )
+        self.lbl_sec_summary.pack(fill=tk.X, pady=(0, 4))
+        f_rt.bind(
+            "<Configure>",
+            lambda e: self.lbl_sec_summary.config(wraplength=max(200, e.width - 20)),
+        )
 
         cols_rt = ("rank", "total_profit", "profit_per_jump", "total_jumps", "hop_count", "margin_percent", "cargo_m3", "summary")
         self.tree_rt = ttk.Treeview(f_rt, columns=cols_rt, show="headings", height=12)
@@ -519,6 +644,10 @@ class EveRouteWatcherGUI:
         self.v_empty.set(c.allow_empty_hops)
         self.v_structures.set(c.include_structures)
         self.v_sound.set(c.notify_sound)
+        self.v_budget_m.set(f"{c.budget_isk / 1_000_000:.1f}")
+        self.v_min_item_profit_m.set(f"{c.min_item_profit_isk / 1_000_000:.2f}".rstrip("0").rstrip("."))
+        self.v_multi_item.set(c.multi_item)
+        self.v_single_hop.set(c.single_hop_cargo)
 
     def _save_settings_silent(self) -> bool:
         try:
@@ -536,6 +665,10 @@ class EveRouteWatcherGUI:
                 broker_fee_percent=max(0.0, min(100.0, float(self.v_broker.get()))),
                 scan_interval_minutes=max(1, int(self.v_interval.get())),
                 allow_empty_hops=bool(self.v_empty.get()),
+                multi_item=bool(self.v_multi_item.get()),
+                single_hop_cargo=bool(self.v_single_hop.get()),
+                budget_isk=max(0.0, float(self.v_budget_m.get()) * 1_000_000.0),
+                min_item_profit_isk=max(0.0, float(self.v_min_item_profit_m.get()) * 1_000_000.0),
                 include_structures=bool(self.v_structures.get()),
                 notify_sound=bool(self.v_sound.get()),
                 sso_client_id=self.cfg.sso_client_id,
@@ -543,6 +676,11 @@ class EveRouteWatcherGUI:
                 sso_refresh_token=self.cfg.sso_refresh_token,
                 sso_expires_at=self.cfg.sso_expires_at,
                 sso_character_name=self.cfg.sso_character_name,
+                window_geometry=self.cfg.window_geometry,
+                window_maximized=self.cfg.window_maximized,
+                main_sashes=self.cfg.main_sashes,
+                mid_sash=self.cfg.mid_sash,
+                column_widths=dict(self.cfg.column_widths) if isinstance(self.cfg.column_widths, dict) else {},
             )
             if c.max_hops < c.min_hops:
                 c.max_hops = c.min_hops
@@ -624,9 +762,328 @@ class EveRouteWatcherGUI:
 
     def _load_screening_routes(self, screening_id: int) -> None:
         self.selected_screening_id = screening_id
-        self.current_routes = get_routes_for_screening(screening_id)
-        self.lbl_routes_hdr.config(text=f"Routes for Screening #{screening_id} ({len(self.current_routes)})")
-        self._render_routes()
+        self._raw_routes = get_routes_for_screening(screening_id)
+        self._last_sec_path_key = None
+        self._apply_live_filters(update_sec=True)
+
+    def _bind_live_numeric_entry(
+        self,
+        entry: ttk.Entry,
+        var: tk.StringVar,
+        step: float,
+        min_val: float,
+        max_val: Optional[float] = None,
+        is_int: bool = False,
+        fmt: str = "{:.1f}",
+        shift_step: Optional[float] = None,
+        field_name: str = "",
+    ) -> None:
+        s_step = shift_step if shift_step is not None else step
+
+        def _step(delta: float) -> str:
+            try:
+                cur = float(var.get())
+            except (ValueError, tk.TclError):
+                cur = min_val
+            nxt = cur + delta
+            if nxt < min_val:
+                nxt = min_val
+            if max_val is not None and nxt > max_val:
+                nxt = max_val
+            if is_int:
+                iv = int(round(nxt))
+                var.set(str(iv))
+                if field_name == "min_hops":
+                    try:
+                        mx = int(float(self.v_max_hops.get()))
+                        if iv > mx:
+                            self.v_max_hops.set(str(iv))
+                    except (ValueError, tk.TclError):
+                        pass
+                elif field_name == "max_hops":
+                    try:
+                        mn = int(float(self.v_min_hops.get()))
+                        if iv < mn:
+                            self.v_min_hops.set(str(iv))
+                    except (ValueError, tk.TclError):
+                        pass
+            else:
+                nxt = round(nxt, 4)
+                txt = fmt.format(nxt)
+                if "." in txt and fmt == "{:.2f}":
+                    txt = txt.rstrip("0").rstrip(".")
+                var.set(txt)
+            self._apply_live_filters(update_sec=False)
+            self._schedule_save_live_settings()
+            return "break"
+
+        def _on_key(event) -> None:
+            if event.keysym in ("Up", "Down", "Shift_L", "Shift_R"):
+                return
+            try:
+                float(var.get())
+            except (ValueError, tk.TclError):
+                return
+            self._apply_live_filters(update_sec=False)
+            self._schedule_save_live_settings()
+
+        entry.bind("<Up>", lambda _e: _step(step))
+        entry.bind("<Down>", lambda _e: _step(-step))
+        entry.bind("<Shift-Up>", lambda _e: _step(s_step))
+        entry.bind("<Shift-Down>", lambda _e: _step(-s_step))
+        entry.bind("<KeyRelease>", _on_key)
+
+    def _schedule_save_live_settings(self) -> None:
+        if self._live_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._live_save_after_id)
+            except Exception:
+                pass
+        self._live_save_after_id = self.root.after(400, self._persist_live_settings)
+
+    def _persist_live_settings(self) -> None:
+        self._live_save_after_id = None
+        try:
+            mn = max(1, min(10, int(float(self.v_min_hops.get()))))
+            mx = max(mn, min(10, int(float(self.v_max_hops.get()))))
+            self.cfg.min_hops = mn
+            self.cfg.max_hops = mx
+            self.cfg.min_route_security = max(0.0, min(1.0, float(self.v_min_sec.get())))
+            self.cfg.budget_isk = max(0.0, float(self.v_budget_m.get()) * 1_000_000.0)
+            self.cfg.min_item_profit_isk = max(0.0, float(self.v_min_item_profit_m.get()) * 1_000_000.0)
+            save_config(self.cfg)
+        except (ValueError, tk.TclError):
+            pass
+
+    def _on_toggle_setting(self) -> None:
+        self.cfg.multi_item = bool(self.v_multi_item.get())
+        self.cfg.single_hop_cargo = bool(self.v_single_hop.get())
+        save_config(self.cfg)
+
+    def _current_min_sec(self) -> float:
+        try:
+            return max(0.0, min(1.0, float(self.v_min_sec.get())))
+        except (ValueError, tk.TclError):
+            return self.cfg.min_route_security
+
+    def _leg_jumps(self, src: int, dst: int, min_sec: float) -> Optional[int]:
+        if src == dst:
+            return 0
+        ckey = (src, dst, round(min_sec, 4))
+        if ckey in self._leg_jumps_cache:
+            return self._leg_jumps_cache[ckey]
+        if self._sys_graph.ensure_loaded():
+            path = self._sys_graph.shortest_path(src, dst, min_sec)
+            res = (len(path) - 1) if path else None
+        else:
+            s_ok = (self._get_sys_sec(src) or 0.0) >= min_sec
+            d_ok = (self._get_sys_sec(dst) or 0.0) >= min_sec
+            res = 0 if (s_ok and d_ok) else None
+        self._leg_jumps_cache[ckey] = res
+        return res
+
+    def _route_meets_min_sec(self, hops: List[Dict[str, Any]], min_sec: float) -> bool:
+        if min_sec <= 0.0 or not hops:
+            return True
+        if len(hops) > 1 and isinstance(hops[0].get("path_legs"), list):
+            legs = tuple((int(leg[0]), int(leg[1])) for leg in hops[0]["path_legs"])
+        else:
+            legs = tuple((int(h["system_id"]), int(h["dest_system_id"])) for h in hops)
+        ckey = (legs, round(min_sec, 4))
+        cached = self._sec_reach_cache.get(ckey)
+        if cached is not None:
+            return cached
+
+        if self._sys_graph.ensure_loaded():
+            ok = True
+            for idx, (src, dst) in enumerate(legs):
+                if idx > 0 and legs[idx - 1][1] != src:
+                    if not self._sys_graph.shortest_path(legs[idx - 1][1], src, min_sec):
+                        ok = False
+                        break
+                if not self._sys_graph.shortest_path(src, dst, min_sec):
+                    ok = False
+                    break
+        else:
+            ok = all(
+                (self._get_sys_sec(src) or 0.0) >= min_sec
+                and (self._get_sys_sec(dst) or 0.0) >= min_sec
+                for src, dst in legs
+            )
+        self._sec_reach_cache[ckey] = ok
+        return ok
+
+    def _apply_live_filters(self, update_sec: bool = False) -> None:
+        try:
+            cutoff_m = max(0.0, float(self.v_min_item_profit_m.get()))
+        except (ValueError, tk.TclError):
+            cutoff_m = 0.0
+        cutoff = cutoff_m * 1_000_000.0
+
+        try:
+            budget_m = max(0.0, float(self.v_budget_m.get()))
+        except (ValueError, tk.TclError):
+            budget_m = 0.0
+        budget_isk = budget_m * 1_000_000.0
+
+        try:
+            min_hops = max(1, int(float(self.v_min_hops.get())))
+        except (ValueError, tk.TclError):
+            min_hops = 1
+        try:
+            max_hops = max(min_hops, int(float(self.v_max_hops.get())))
+        except (ValueError, tk.TclError):
+            max_hops = min_hops
+
+        min_sec = self._current_min_sec()
+        buy_cost_mult = 1.0 + max(0.0, min(100.0, self.cfg.broker_fee_percent)) / 100.0
+        sell_rev_mult = max(
+            0.0,
+            1.0
+            - (max(0.0, min(100.0, self.cfg.broker_fee_percent)) + max(0.0, min(100.0, self.cfg.sales_tax_percent)))
+            / 100.0,
+        )
+
+        filtered: List[Dict[str, Any]] = []
+        for r in self._raw_routes:
+            hop_count = int(r.get("hop_count") or len(r.get("hops", [])))
+            if hop_count < min_hops or hop_count > max_hops:
+                continue
+
+            orig_hops = r.get("hops", [])
+            if not orig_hops:
+                continue
+            if not self._route_meets_min_sec(orig_hops, min_sec):
+                continue
+
+            kept = [h for h in orig_hops if float(h.get("profit", 0.0)) >= cutoff]
+            if not kept:
+                continue
+
+            # Enforce wallet budget stop-by-stop if budget_isk > 0
+            if budget_isk > 0.0:
+                cash = budget_isk
+                has_legs = any("leg" in h for h in kept)
+                if has_legs:
+                    max_leg = max(int(h.get("sell_leg") or h.get("leg") or 1) for h in kept)
+                    budget_kept: List[Dict[str, Any]] = []
+                    for stop in range(1, max_leg + 1):
+                        if stop > 1:
+                            for bh in budget_kept:
+                                if int(bh.get("sell_leg") or bh.get("leg") or 1) == stop - 1:
+                                    cash += float(bh["sell_price"]) * sell_rev_mult * int(bh["units"])
+                        at_stop = sorted(
+                            [h for h in kept if int(h.get("leg") or 1) == stop],
+                            key=lambda x: float(x.get("profit", 0.0)),
+                            reverse=True,
+                        )
+                        for h in at_stop:
+                            cost = float(h["buy_price"]) * buy_cost_mult * int(h["units"])
+                            if cost <= cash + 1e-6:
+                                cash -= cost
+                                budget_kept.append(h)
+                    kept = budget_kept
+                else:
+                    budget_kept = []
+                    for h in kept:
+                        cost = float(h["buy_price"]) * buy_cost_mult * int(h["units"])
+                        if cost <= cash + 1e-6:
+                            cash -= cost
+                            cash += float(h["sell_price"]) * sell_rev_mult * int(h["units"])
+                            budget_kept.append(h)
+                    kept = budget_kept
+                if not kept:
+                    continue
+
+            if len(kept) == len(orig_hops) and not self._sys_graph.ensure_loaded():
+                filtered.append(dict(r))
+                continue
+
+            nr = dict(r)
+            nr["hops"] = [dict(h) for h in kept]
+            total_profit = sum(float(h["profit"]) for h in kept)
+
+            if self._sys_graph.ensure_loaded():
+                if isinstance(orig_hops[0].get("path_legs"), list):
+                    legs = orig_hops[0]["path_legs"]
+                    nr["hops"][0]["path_legs"] = legs
+                    leg_j = []
+                    for leg_src, leg_dst in legs:
+                        lj = self._leg_jumps(int(leg_src), int(leg_dst), min_sec)
+                        if lj is None:
+                            leg_j = []
+                            break
+                        leg_j.append(lj)
+                    if not leg_j:
+                        continue
+                    tj = max(1, sum(leg_j))
+                    for h in nr["hops"]:
+                        if "leg" in h and "sell_leg" in h:
+                            l1 = max(1, int(h["leg"]))
+                            l2 = max(l1, int(h["sell_leg"]))
+                            h["jumps"] = sum(leg_j[l1 - 1 : l2])
+                            if int(h.get("empty_jumps", 0)) > 0 and l1 >= 2:
+                                h["empty_jumps"] = leg_j[l1 - 2]
+                        else:
+                            hj = self._leg_jumps(int(h["system_id"]), int(h["dest_system_id"]), min_sec)
+                            if hj is not None:
+                                h["jumps"] = hj
+                else:
+                    tj = 0
+                    for idx_h, h in enumerate(nr["hops"]):
+                        hj = self._leg_jumps(int(h["system_id"]), int(h["dest_system_id"]), min_sec)
+                        if hj is not None:
+                            h["jumps"] = hj
+                        ej = int(h.get("empty_jumps", 0))
+                        if idx_h > 0 and ej > 0:
+                            prev_dst = int(nr["hops"][idx_h - 1]["dest_system_id"])
+                            rej = self._leg_jumps(prev_dst, int(h["system_id"]), min_sec)
+                            if rej is not None:
+                                h["empty_jumps"] = rej
+                                ej = rej
+                        tj += int(h.get("jumps", 0)) + ej
+                    tj = max(1, tj)
+            else:
+                if isinstance(orig_hops[0].get("path_legs"), list):
+                    nr["hops"][0]["path_legs"] = orig_hops[0]["path_legs"]
+                    tj = int(r["total_jumps"])
+                else:
+                    tj = sum(int(h.get("jumps", 0)) + int(h.get("empty_jumps", 0)) for h in kept)
+                tj = max(1, tj)
+            total_buy = sum(float(h["buy_price"]) * buy_cost_mult * int(h["units"]) for h in kept)
+            margin_pct = (total_profit / total_buy * 100.0) if total_buy > 0 else 0.0
+
+            if any("leg" in h for h in kept):
+                max_leg = max(int(h.get("sell_leg") or h.get("leg") or 1) for h in kept)
+                peak_cargo = 0.0
+                for leg_idx in range(1, max_leg + 1):
+                    onboard = sum(
+                        float(h.get("cargo_m3", 0.0))
+                        for h in kept
+                        if int(h.get("leg") or 1) <= leg_idx <= int(h.get("sell_leg") or h.get("leg") or 1)
+                    )
+                    peak_cargo = max(peak_cargo, onboard)
+            else:
+                peak_cargo = max((float(h.get("cargo_m3", 0.0)) for h in kept), default=0.0)
+
+            nr["total_profit"] = total_profit
+            nr["total_jumps"] = tj
+            nr["profit_per_jump"] = total_profit / tj
+            nr["margin_percent"] = round(margin_pct, 2)
+            nr["cargo_m3"] = round(peak_cargo, 2)
+            if len(kept) != len(orig_hops):
+                nr["summary"] = " -> ".join(
+                    [f"{h['system_name']} ({h['type_name']})" for h in kept]
+                    + ([kept[-1]["dest_system_name"]] if kept else [])
+                )
+            filtered.append(nr)
+
+        self.current_routes = filtered
+        if self.view_mode == "screening" and self.selected_screening_id is not None:
+            self.lbl_routes_hdr.config(
+                text=f"Routes for Screening #{self.selected_screening_id} ({len(self.current_routes)})"
+            )
+        self._render_routes(defer_sec=not update_sec)
 
     def show_all_best_profit(self) -> None:
         self.view_mode = "all_best"
@@ -658,7 +1115,7 @@ class EveRouteWatcherGUI:
             self.sort_desc = True
         self._render_routes()
 
-    def _render_routes(self) -> None:
+    def _render_routes(self, defer_sec: bool = False) -> None:
         key_map = {
             "total_profit": lambda r: r["total_profit"],
             "profit_per_jump": lambda r: r["profit_per_jump"],
@@ -672,8 +1129,15 @@ class EveRouteWatcherGUI:
         self.current_routes.sort(key=key_fn, reverse=self.sort_desc)
 
         self.tree_rt.delete(*self.tree_rt.get_children())
-        self.tree_hop.delete(*self.tree_hop.get_children())
-        self._update_route_security([])
+        if not self.current_routes:
+            self.tree_hop.delete(*self.tree_hop.get_children())
+            self.tree_shop.delete(*self.tree_shop.get_children())
+            self._shopping_items = []
+            self.lbl_shop_summary.config(text="")
+            self._last_sec_path_key = None
+            self._update_route_security([])
+            return
+
         for idx, r in enumerate(self.current_routes, start=1):
             self.tree_rt.insert(
                 "",
@@ -690,11 +1154,16 @@ class EveRouteWatcherGUI:
                     r.get("summary", ""),
                 ),
             )
-        if self.current_routes:
-            self.tree_rt.selection_set("0")
-            self.on_select_route()
+        self.tree_rt.selection_set("0")
+        self.on_select_route(defer_sec=defer_sec)
 
-    def on_select_route(self, _evt=None) -> None:
+    def _run_deferred_sec(self, hops: List[Dict[str, Any]], path_key: tuple) -> None:
+        self._sec_debounce_after_id = None
+        if path_key != self._last_sec_path_key:
+            self._last_sec_path_key = path_key
+            self._update_route_security(hops)
+
+    def on_select_route(self, _evt=None, defer_sec: bool = False) -> None:
         sel = self.tree_rt.selection()
         if not sel:
             return
@@ -705,34 +1174,280 @@ class EveRouteWatcherGUI:
         self._current_hops = hops
         self.tree_hop.delete(*self.tree_hop.get_children())
         for i, h in enumerate(hops, start=1):
-            sec_str = self._format_hop_sec(h)
+            sec_str, lowest_sec = self._hop_sec_info(h)
+            if h.get("leg") and h.get("sell_leg"):
+                hop_lbl = str(h["leg"]) if h["leg"] == h["sell_leg"] else f"{h['leg']}→{h['sell_leg']}"
+            else:
+                hop_lbl = str(i)
+            sec_tags = ()
+            if h.get("_expired"):
+                sec_tags = ("null",)
+                profit_str = "EXPIRED (0)"
+            elif h.get("_reduced"):
+                sec_tags = ("low",)
+                profit_str = f"{format_isk(h['profit'])} ISK (!)"
+            else:
+                profit_str = f"{format_isk(h['profit'])} ISK"
+                if lowest_sec is not None:
+                    if lowest_sec >= 0.45:
+                        sec_tags = ("high",)
+                    elif lowest_sec > 0.0:
+                        sec_tags = ("low",)
+                    else:
+                        sec_tags = ("null",)
             self.tree_hop.insert(
                 "",
                 tk.END,
                 iid=str(i - 1),
                 values=(
-                    i,
+                    hop_lbl,
                     h.get("station_name") or f"Station {h['location_id']}",
                     h.get("dest_station_name") or f"Station {h['dest_location_id']}",
                     sec_str,
                     h["type_name"],
                     h["units"],
+                    f"{h.get('cargo_m3', 0.0):.1f}",
                     f"{h['buy_price']:,.2f}",
                     f"{h['sell_price']:,.2f}",
-                    f"{format_isk(h['profit'])} ISK",
+                    profit_str,
                     h["jumps"],
                     h["empty_jumps"],
                 ),
+                tags=sec_tags,
             )
-        self._update_route_security(hops)
+        self._populate_shopping_list(hops)
+        if len(hops) > 1 and isinstance(hops[0].get("path_legs"), list):
+            path_key = tuple(tuple(leg) for leg in hops[0]["path_legs"])
+        else:
+            path_key = tuple((int(h["system_id"]), int(h["dest_system_id"])) for h in hops)
+
+        if defer_sec:
+            if path_key != self._last_sec_path_key:
+                if self._sec_debounce_after_id is not None:
+                    try:
+                        self.root.after_cancel(self._sec_debounce_after_id)
+                    except Exception:
+                        pass
+                self._sec_debounce_after_id = self.root.after(
+                    180, lambda h=hops, pk=path_key: self._run_deferred_sec(h, pk)
+                )
+        else:
+            self._last_sec_path_key = path_key
+            self._update_route_security(hops)
+
+    def _populate_shopping_list(self, hops: List[Dict[str, Any]]) -> None:
+        self.tree_shop.delete(*self.tree_shop.get_children())
+        self._shopping_items = []
+        if not hops:
+            self.lbl_shop_summary.config(text="")
+            return
+
+        # Group by (buy_stop, location_id, type_id) so items bought at the same stop & station
+        # for different unload destinations combine (e.g. 20 + 200 = 220), while loop-back
+        # buys at a later stop stay separate.
+        grouped: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        order_keys: List[Tuple[int, int, int]] = []
+        for i, h in enumerate(hops, start=1):
+            units = int(h["units"])
+            if units <= 0:
+                continue
+            buy_stop = int(h.get("leg") or i)
+            sell_stop = int(h.get("sell_leg") or buy_stop)
+            loc_id = int(h["location_id"])
+            tid = int(h["type_id"])
+            key = (buy_stop, loc_id, tid)
+            units = int(h["units"])
+            vol = float(h.get("cargo_m3", 0.0))
+            cost = float(h["buy_price"]) * units
+            hop_lbl = str(buy_stop) if buy_stop == sell_stop else f"{buy_stop}→{sell_stop}"
+
+            if key not in grouped:
+                grouped[key] = {
+                    "stop": buy_stop,
+                    "location_id": loc_id,
+                    "station_name": h.get("station_name") or f"Station {loc_id}",
+                    "type_id": tid,
+                    "type_name": h["type_name"],
+                    "units": 0,
+                    "vol": 0.0,
+                    "cost": 0.0,
+                    "dest_parts": [],
+                }
+                order_keys.append(key)
+
+            entry = grouped[key]
+            entry["units"] += units
+            entry["vol"] += vol
+            entry["cost"] += cost
+            entry["dest_parts"].append((hop_lbl, units))
+
+        total_cost = 0.0
+        for idx, key in enumerate(order_keys):
+            entry = grouped[key]
+            total_cost += entry["cost"]
+            if len(entry["dest_parts"]) == 1:
+                dest_str = f"Hop {entry['dest_parts'][0][0]}"
+            else:
+                dest_str = ", ".join(f"{hl} ({u})" for hl, u in entry["dest_parts"])
+            self._shopping_items.append(entry)
+            self.tree_shop.insert(
+                "",
+                tk.END,
+                iid=str(idx),
+                values=(
+                    entry["stop"],
+                    entry["station_name"],
+                    entry["type_name"],
+                    entry["units"],
+                    f"{entry['vol']:.1f}",
+                    f"{format_isk(entry['cost'])} ISK",
+                    dest_str,
+                ),
+            )
+
+        self.lbl_shop_summary.config(
+            text=f"{len(self._shopping_items)} buys  |  Total cost: {format_isk(total_cost)} ISK"
+        )
+
+    def _load_route_sde_meta(self, hops: List[Dict[str, Any]]) -> Tuple[Dict[int, int], Dict[int, float]]:
+        sys_ids = {int(h["system_id"]) for h in hops} | {int(h["dest_system_id"]) for h in hops}
+        type_ids = {int(h["type_id"]) for h in hops}
+        sys_regions: Dict[int, int] = {}
+        type_volumes: Dict[int, float] = {}
+        if not SDE_DB_PATH.exists():
+            return sys_regions, type_volumes
+        try:
+            with sqlite3.connect(str(SDE_DB_PATH), timeout=3.0) as conn:
+                if sys_ids:
+                    q = ",".join("?" for _ in sys_ids)
+                    for sid, rid in conn.execute(
+                        f"SELECT id, region_id FROM systems WHERE id IN ({q})", tuple(sys_ids)
+                    ):
+                        sys_regions[int(sid)] = int(rid)
+                if type_ids:
+                    q = ",".join("?" for _ in type_ids)
+                    for tid, vol in conn.execute(
+                        f"SELECT id, volume FROM types WHERE id IN ({q})", tuple(type_ids)
+                    ):
+                        type_volumes[int(tid)] = float(vol)
+        except Exception:
+            pass
+        return sys_regions, type_volumes
+
+    def on_refresh_selected_route(self) -> None:
+        sel = self.tree_rt.selection()
+        if not sel:
+            self._show_toast("Select a route first", "#d29922")
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self.current_routes):
+            return
+        route = dict(self.current_routes[idx])
+        hops = route.get("hops", [])
+        if not hops:
+            return
+
+        self.btn_refresh_route.config(state=tk.DISABLED)
+        self.lbl_route_live.config(text="Checking live ESI orders...", foreground="#58a6ff")
+
+        def _worker() -> None:
+            try:
+                sys_regions, type_volumes = self._load_route_sde_meta(hops)
+                updated_route, stats = refresh_single_route(route, self.cfg, sys_regions, type_volumes)
+                err = None
+            except Exception as e:
+                updated_route, stats, err = None, None, str(e)
+
+            def _ui() -> None:
+                self.btn_refresh_route.config(state=tk.NORMAL)
+                if err or updated_route is None or stats is None:
+                    self.lbl_route_live.config(text=f"Live check failed: {err}", foreground="#f85149")
+                    return
+
+                if 0 <= idx < len(self.current_routes):
+                    self.current_routes[idx] = updated_route
+                    self.tree_rt.item(
+                        str(idx),
+                        values=(
+                            idx + 1,
+                            f"{format_isk(updated_route['total_profit'])} ISK",
+                            f"{format_isk(updated_route['profit_per_jump'])}/j",
+                            updated_route["total_jumps"],
+                            updated_route["hop_count"],
+                            f"{updated_route.get('margin_percent', 0.0):.1f}%",
+                            f"{updated_route.get('cargo_m3', 0.0):.1f}",
+                            updated_route.get("summary", ""),
+                        ),
+                    )
+                    self.on_select_route(defer_sec=True)
+
+                exp_cnt = stats["expired"]
+                red_cnt = stats["reduced"]
+                ok_cnt = stats["ok"]
+                ts_now = datetime.datetime.now().strftime("%H:%M:%S")
+                if exp_cnt > 0:
+                    msg = f"Checked {ts_now}: {exp_cnt} EXPIRED, {red_cnt} reduced, {ok_cnt} OK"
+                    col = "#f85149"
+                elif red_cnt > 0:
+                    msg = f"Checked {ts_now}: {red_cnt} reduced, {ok_cnt} OK"
+                    col = "#d29922"
+                else:
+                    msg = f"Checked {ts_now}: all {ok_cnt} OK"
+                    col = "#3fb950"
+                self.lbl_route_live.config(text=msg, foreground=col)
+                self._show_toast(msg, col)
+
+            self.root.after(0, _ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def on_shop_click(self, event) -> None:
+        row_id = self.tree_shop.identify_row(event.y)
+        col_id = self.tree_shop.identify_column(event.x)
+        if not row_id or not col_id:
+            return
+        try:
+            idx = int(row_id)
+            col_num = int(col_id.replace("#", ""))
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(self._shopping_items):
+            return
+        entry = self._shopping_items[idx]
+
+        # #2 = Buy Station, #4 = Qty -> copy to clipboard
+        if col_num in (2, 4):
+            val = entry["station_name"] if col_num == 2 else str(entry["units"])
+            self.root.clipboard_clear()
+            self.root.clipboard_append(val)
+            self.root.update()
+            self._show_toast(f'Copied "{val}" to clipboard')
+            return
+
+        # #3 = Item -> Open Market in EVE + copy item name
+        if col_num == 3:
+            type_id = entry["type_id"]
+            type_name = entry["type_name"]
+            self.root.clipboard_clear()
+            self.root.clipboard_append(type_name)
+            self.root.update()
+
+            def _bg():
+                ok, msg = open_market_in_eve(type_id, self.cfg)
+                def _ui():
+                    if ok:
+                        self._show_toast(f"Opened {type_name} in EVE Market")
+                    elif msg == "not_logged_in":
+                        self._show_toast(f'Copied "{type_name}" (login EVE SSO to open in-game)', "#d29922")
+                    else:
+                        self._show_toast(msg, "#f85149")
+                self.root.after(0, _ui)
+
+            threading.Thread(target=_bg, daemon=True).start()
 
     def on_refresh_route_kills(self) -> None:
         if self._sec_hops:
             self._update_route_security(self._sec_hops, force=True, scope_label=self._sec_scope_label)
-
-    def on_show_full_route_kills(self) -> None:
-        if self._current_hops:
-            self._update_route_security(self._current_hops)
 
     def _update_route_security(
         self, hops: List[Dict[str, Any]], force: bool = False, scope_label: str = ""
@@ -741,7 +1456,6 @@ class EveRouteWatcherGUI:
         req_id = self._sec_req_id
         self._sec_hops = list(hops)
         self._sec_scope_label = scope_label
-        self.btn_sec_full.config(state=tk.NORMAL if scope_label and self._current_hops else tk.DISABLED)
         self.tree_sec.delete(*self.tree_sec.get_children())
 
         if not hops:
@@ -749,7 +1463,7 @@ class EveRouteWatcherGUI:
             return
 
         sys_ids, total_jumps = self._sys_graph.extract_route_systems(
-            hops, min_security=self.cfg.min_route_security
+            hops, min_security=self._current_min_sec()
         )
         if not sys_ids:
             self.lbl_sec_summary.config(text="SDE stargate data unavailable (run a scan or wait for SDE).")
@@ -889,10 +1603,11 @@ class EveRouteWatcherGUI:
         sys_parts = [f"{hs_cnt} HS", f"{ls_cnt} LS"]
         if ns_cnt > 0:
             sys_parts.append(f"{ns_cnt} NS")
+        min_route_sec = min((item[3] for item in route_sys_info), default=1.0)
 
         prefix = f"[{scope_label}]  " if scope_label else ""
         summary = (
-            f"{prefix}{total_jumps} jumps ({' / '.join(sys_parts)})  |  "
+            f"{prefix}{total_jumps} jumps (Lowest {min_route_sec:.1f} | {' / '.join(sys_parts)})  |  "
             f"Total Kills (3h/12h/48h): {tot[0]} / {tot[1]} / {tot[2]}  |  "
             f"Highsec: {hs_k[0]} / {hs_k[1]} / {hs_k[2]}  |  "
             f"Lowsec: {ls_k[0]} / {ls_k[1]} / {ls_k[2]}"
@@ -934,17 +1649,31 @@ class EveRouteWatcherGUI:
             pass
         return None
 
-    def _format_hop_sec(self, h: Dict[str, Any]) -> str:
+    def _hop_sec_info(self, h: Dict[str, Any]) -> Tuple[str, Optional[float]]:
         s_sec = h.get("start_sec")
         e_sec = h.get("end_sec")
         m_sec = h.get("min_sec")
         if s_sec is not None and e_sec is not None and m_sec is not None:
-            return f"{s_sec:.1f}-{e_sec:.1f} (lowest {m_sec:.2f})"
+            return f"{s_sec:.1f}-{e_sec:.1f} (lowest {m_sec:.1f})", float(m_sec)
+        h_single = {k: v for k, v in h.items() if k != "path_legs"} if "path_legs" in h else h
+        sys_ids, _ = self._sys_graph.extract_route_systems(
+            [h_single], min_security=self._current_min_sec()
+        )
+        if sys_ids:
+            secs = [self._sys_graph.system_info(sid)[1] for sid in sys_ids]
+            s_sec = secs[0]
+            e_sec = secs[-1]
+            m_sec = min(secs)
+            return f"{s_sec:.1f}-{e_sec:.1f} (lowest {m_sec:.1f})", m_sec
         s_sec = self._get_sys_sec(h.get("system_id", 0))
         e_sec = self._get_sys_sec(h.get("dest_system_id", 0))
         if s_sec is not None and e_sec is not None:
-            return f"{s_sec:.1f}-{e_sec:.1f}"
-        return "-"
+            m_sec = min(s_sec, e_sec)
+            return f"{s_sec:.1f}-{e_sec:.1f}", m_sec
+        return "-", None
+
+    def _format_hop_sec(self, h: Dict[str, Any]) -> str:
+        return self._hop_sec_info(h)[0]
 
     def _load_system_names(self) -> List[str]:
         if not SDE_DB_PATH.exists():
@@ -1087,7 +1816,9 @@ class EveRouteWatcherGUI:
         if hop_idx < 0 or hop_idx >= len(self._current_hops):
             return
         hop = self._current_hops[hop_idx]
-        self._update_route_security([hop], scope_label=f"Hop {hop_idx + 1}")
+        single_hop = dict(hop)
+        single_hop.pop("path_legs", None)
+        self._update_route_security([single_hop], scope_label=f"Hop {hop_idx + 1}")
 
         # #2 = Buy Station, #3 = Sell Station, #6 = Qty -> copy to clipboard
         if col_num in (2, 3, 6):
@@ -1124,7 +1855,97 @@ class EveRouteWatcherGUI:
 
             threading.Thread(target=_bg, daemon=True).start()
 
+    def _tree_map(self) -> Dict[str, ttk.Treeview]:
+        return {
+            "hop": self.tree_hop,
+            "shop": self.tree_shop,
+            "sec": self.tree_sec,
+            "rt": self.tree_rt,
+            "scr": self.tree_scr,
+        }
+
+    def _bind_tree_column_saves(self) -> None:
+        for tree in self._tree_map().values():
+            tree.bind("<ButtonRelease-1>", lambda _e: self._schedule_save_window_state(), add="+")
+
+    def _restore_pane_sashes(self, done: bool = True) -> None:
+        try:
+            self.root.update_idletasks()
+            if self.cfg.main_sashes:
+                parts = [int(x) for x in self.cfg.main_sashes.split(",") if x.strip()]
+                for idx in range(len(parts) - 1, -1, -1):
+                    if parts[idx] > 0:
+                        self.main_pane.sashpos(idx, parts[idx])
+                self.root.update_idletasks()
+                for idx, pos in enumerate(parts):
+                    if pos > 0:
+                        self.main_pane.sashpos(idx, pos)
+            if self.cfg.mid_sash and int(self.cfg.mid_sash) > 0:
+                self.mid_pane.sashpos(0, int(self.cfg.mid_sash))
+            if isinstance(self.cfg.column_widths, dict):
+                for name, tree in self._tree_map().items():
+                    widths = self.cfg.column_widths.get(name)
+                    if not isinstance(widths, dict):
+                        continue
+                    valid_cols = set(tree["columns"])
+                    for col, w in widths.items():
+                        if col in valid_cols and isinstance(w, (int, float)) and int(w) >= 15:
+                            tree.column(col, width=int(w))
+        except Exception:
+            pass
+        finally:
+            if done:
+                self._restoring_layout = False
+
+    def _on_window_configure(self, event) -> None:
+        if event.widget is not self.root or self._restoring_layout:
+            return
+        self._schedule_save_window_state()
+
+    def _schedule_save_window_state(self) -> None:
+        if self._restoring_layout:
+            return
+        if self._win_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._win_save_after_id)
+            except Exception:
+                pass
+        self._win_save_after_id = self.root.after(500, self._save_window_state)
+
+    def _save_window_state(self) -> None:
+        self._win_save_after_id = None
+        try:
+            state = self.root.state()
+            is_zoomed = state == "zoomed"
+            self.cfg.window_maximized = is_zoomed
+            if state == "normal":
+                self.cfg.window_geometry = self.root.geometry()
+            try:
+                s0 = self.main_pane.sashpos(0)
+                s1 = self.main_pane.sashpos(1)
+                if s0 > 0 and s1 > s0:
+                    self.cfg.main_sashes = f"{s0},{s1}"
+            except Exception:
+                pass
+            try:
+                ms = self.mid_pane.sashpos(0)
+                if ms > 0:
+                    self.cfg.mid_sash = ms
+            except Exception:
+                pass
+            try:
+                col_map: Dict[str, Dict[str, int]] = {}
+                for name, tree in self._tree_map().items():
+                    col_map[name] = {c: int(tree.column(c, "width")) for c in tree["columns"]}
+                self.cfg.column_widths = col_map
+            except Exception:
+                pass
+            save_config(self.cfg)
+        except Exception:
+            pass
+
     def _on_close(self) -> None:
+        self._save_window_state()
         self._stop_polling.set()
         self.root.destroy()
 

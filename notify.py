@@ -22,10 +22,24 @@ def send_route_notification(
     top_profit = format_isk(best_route["total_profit"])
     ppj = format_isk(best_route["profit_per_jump"])
     hops = best_route["hops"]
-    path_str = " -> ".join(
-        [h["system_name"] for h in hops] + ([hops[-1]["dest_system_name"]] if hops else [])
-    )
-    items_str = ", ".join(f"{h['type_name']} x{h['units']}" for h in hops)
+    if hops and isinstance(hops[0].get("path_legs"), list):
+        legs = hops[0]["path_legs"]
+        sys_names = {}
+        for h in hops:
+            sys_names[h["system_id"]] = h["system_name"]
+            sys_names[h["dest_system_id"]] = h["dest_system_name"]
+        path_str = " -> ".join(
+            [sys_names.get(leg[0], str(leg[0])) for leg in legs]
+            + ([sys_names.get(legs[-1][1], str(legs[-1][1]))] if legs else [])
+        )
+    else:
+        path_str = " -> ".join(
+            [h["system_name"] for h in hops] + ([hops[-1]["dest_system_name"]] if hops else [])
+        )
+    shown_items = hops[:4]
+    items_str = ", ".join(f"{h['type_name']} x{h['units']}" for h in shown_items)
+    if len(hops) > 4:
+        items_str += f" (+{len(hops) - 4} more)"
 
     title = f"EVE Route: {top_profit} ISK ({qualifying_count} found from {system_name})"
     body = (

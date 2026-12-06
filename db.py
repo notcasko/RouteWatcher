@@ -105,10 +105,35 @@ def insert_screening(
             rows = []
             for r in to_save:
                 hops = r["hops"]
-                summary = " -> ".join(
-                    [f"{h['system_name']} ({h['type_name']})" for h in hops]
-                    + ([hops[-1]["dest_system_name"]] if hops else [])
-                )
+                if hops and isinstance(hops[0].get("path_legs"), list):
+                    legs = hops[0]["path_legs"]
+                    sys_names = {}
+                    for h in hops:
+                        sys_names[h["system_id"]] = h["system_name"]
+                        sys_names[h["dest_system_id"]] = h["dest_system_name"]
+                    parts = []
+                    for i, leg in enumerate(legs):
+                        sname = sys_names.get(leg[0], str(leg[0]))
+                        leg_items = [h for h in hops if h.get("leg") == i + 1]
+                        if not leg_items:
+                            lbl = "empty" if i == 0 or not any(
+                                int(h.get("leg") or 1) <= i + 1 <= int(h.get("sell_leg") or 1) for h in hops
+                            ) else "carry"
+                            parts.append(f"{sname} ({lbl})")
+                        elif len(leg_items) == 1:
+                            parts.append(f"{sname} ({leg_items[0]['type_name']})")
+                        else:
+                            parts.append(
+                                f"{sname} ({len(leg_items)} items: {leg_items[0]['type_name']} +{len(leg_items) - 1})"
+                            )
+                    if legs:
+                        parts.append(sys_names.get(legs[-1][1], str(legs[-1][1])))
+                    summary = " -> ".join(parts)
+                else:
+                    summary = " -> ".join(
+                        [f"{h['system_name']} ({h['type_name']})" for h in hops]
+                        + ([hops[-1]["dest_system_name"]] if hops else [])
+                    )
                 rows.append(
                     (
                         screening_id,
